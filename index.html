@@ -49,10 +49,10 @@ async function saveCollection(nation, section, transform) {
 }
 window.editSection = section => {
   const nation = current();
-  if (!gm() || !nation || !recordFields[section]) return;
+  if (!gm() || !nation || !fieldsFor(section)) return;
   const records = nation.sheet[section] || [];
-  const controls = records.map((record,index) => `<div class="card row"><strong>${esc(record.name || 'Unnamed record')}</strong><div class="spacer"></div><button type="button" onclick="switchRecord('${section}',${index})">Edit</button><button type="button" onclick="removeRecord('${section}',${index})">Remove</button></div>`).join('');
-  modal('Manage '+section, `<button type="button" onclick="switchRecord('${section}')">+ Add ${recordNames[section]}</button>${controls || empty('No records yet.')}`, async()=>{}, 'Done');
+  const controls = records.map((record,index) => `<div class="card row"><strong>${esc(record.name || 'Unnamed record')}</strong><div class="spacer"></div><button type="button" onclick="switchRecord('${section}',${index})">Edit</button><button type="button" onclick="saveRecordPreset('${section}',${index})">Save as preset</button><button type="button" onclick="removeRecord('${section}',${index})">Remove</button></div>`).join('');
+  modal('Manage '+sectionTitle(section), `<button type="button" onclick="switchRecord('${section}')">+ Add ${esc(itemTitle(section))}</button>${controls || empty('No records yet.')}`, async()=>{}, 'Done');
 };
 window.switchRecord = (section,index) => {
   $('modal').close();
@@ -60,9 +60,9 @@ window.switchRecord = (section,index) => {
 };
 window.editRecord = (section,index,preset) => {
   const nation = current();
-  if (!gm() || !nation || !recordFields[section]) return;
+  if (!gm() || !nation || !fieldsFor(section)) return;
   const record = nation.sheet[section]?.[index];
-  const fields = recordFields[section];
+  const fields = fieldsFor(section);
   const inputs = fields.map(([key,label,type='text']) => {
     const value = (record || preset)?.[key];
     if (type === 'checkbox') return `<label><input style="display:inline;width:auto" name="${key}" type="checkbox" ${value?'checked':''}> ${esc(label)}</label>`;
@@ -70,7 +70,7 @@ window.editRecord = (section,index,preset) => {
     const options = Array.isArray(type) && value && !type.includes(value) ? [...type,String(value)] : type;
     return field(key,label,value ?? '',options,extra);
   }).join('');
-  modal((record?'Edit ':'Add ')+recordNames[section], `<div class="grid">${inputs}</div>`, async values => {
+  modal((record?'Edit ':'Add ')+itemTitle(section), `<div class="grid">${inputs}</div>`, async values => {
     if (!values.name.trim()) throw Error('Enter a name.');
     const updated = {...(record || preset), id:record?.id || crypto.randomUUID()};
     for (const [key,,type] of fields) {
@@ -139,15 +139,15 @@ nationView = function(){
   return html;
 };
 window.pickRecordPreset = section => {
-  const templates = recordPresets[section];
-  if (!gm() || !templates) return;
-  modal('Choose a '+recordNames[section]+' preset', templates.map(([title,record],i) =>
+  const templates = presetsFor(section);
+  if (!gm() || !fieldsFor(section)) return;
+  modal('Choose a '+itemTitle(section)+' preset', templates.map(([title,record],i) =>
     `<div class="card row"><div><strong>${esc(title)}</strong><div class="small">${esc(record.effect || record.doctrine || record.notes || record.name)}</div></div><div class="spacer"></div><button type="button" onclick="useRecordPreset('${section}',${i})">Use preset</button></div>`
-  ).join(''), async()=>{}, 'Done');
+  ).join('') || empty('Save a record as a preset to reuse it here.'), async()=>{}, 'Done');
 };
 window.useRecordPreset = (section,index) => {
   $('modal').close();
-  window.editRecord(section,undefined,recordPresets[section][index][1]);
+  window.editRecord(section,undefined,presetsFor(section)[index][1]);
 };
 const plainOverview = overview;
 overview = function(){
@@ -182,6 +182,110 @@ window.createExample = index => {
     selected = nation.id;
     view = 'nation';
   }, 'Create nation');
+};
+const sectionNames = {assets:'Assets',settlements:'Settlements',units:'Units',projects:'Projects',capabilities:'Capabilities'};
+const fieldTypes = {'Short text':'text','Long text':'long','Number':'number','Checkbox':'checkbox','Dropdown':'select'};
+function sheetDesign(rules=camp.rules) {
+  return rules.sheetDesign || {};
+}
+function sectionTitle(key) {
+  return sectionNames[key] || sheetDesign()[key]?.label || 'Records';
+}
+function itemTitle(key) {
+  return recordNames[key] || 'record';
+}
+function fieldsFor(key) {
+  const section = sheetDesign()[key];
+  if (!recordFields[key] && !section) return null;
+  const base = recordFields[key] || [['name','Record name']];
+  return [...base,...(section?.fields || []).map(f=>[f.id,f.label,f.type==='select'?f.options:f.type])];
+}
+function presetsFor(key) {
+  return [...(recordPresets[key] || []),...(sheetDesign()[key]?.presets || []).map(p=>[p.label,p.record])];
+}
+async function changeDesign(change) {
+  const id = camp.id;
+  const {rules} = await query(db.from('dominion_campaigns').select('rules').eq('id',id).single());
+  const design = structuredClone(sheetDesign(rules));
+  change(design);
+  const saved = await query(db.from('dominion_campaigns').update({rules:{...rules,sheetDesign:design}})
+    .eq('id',id).eq('rules',JSON.stringify(rules)).select('id'));
+  if (!saved.length) throw Error('Campaign settings changed while saving. Refresh and try again.');
+}
+const rulesWithPointBudget = ruleView;
+ruleView = function(){
+  const html = rulesWithPointBudget();
+  if (!gm()) return html;
+  const design = sheetDesign();
+  const keys = [...sections,...Object.keys(design).filter(key=>!sections.includes(key))];
+  return html+`<div class="card"><div class="row"><h2>Nation sheet designer</h2><div class="spacer"></div><button onclick="addSheetSection()">+ Section</button></div>
+    <p>Fields and presets are shared by the nations in this campaign.</p>
+    ${keys.map(key=>`<div class="card"><div class="row"><h3>${esc(sectionTitle(key))}</h3><div class="spacer"></div><button onclick="editSheetField('${key}')">+ Field</button></div>
+      ${(design[key]?.fields || []).map(f=>`<div class="toolbar"><span>${esc(f.label)} · ${esc(Object.keys(fieldTypes).find(name=>fieldTypes[name]===f.type))}</span><button onclick="editSheetField('${key}','${f.id}')">Edit</button></div>`).join('')}
+      <p class="small">${presetsFor(key).length} presets available</p></div>`).join('')}</div>`;
+};
+window.addSheetSection = () => {
+  if (!gm()) return;
+  modal('Add sheet section',field('label','Section name','','text','required maxlength="80"'),async values=>{
+    const label = values.label.trim();
+    if (!label) throw Error('Enter a section name.');
+    await changeDesign(design=>{design['section-'+crypto.randomUUID()]={label,fields:[],presets:[]};});
+  });
+};
+window.editSheetField = (key,id) => {
+  if (!gm() || !fieldsFor(key)) return;
+  const existing = sheetDesign()[key]?.fields?.find(f=>f.id===id);
+  const selectedType = Object.keys(fieldTypes).find(name=>fieldTypes[name]===existing?.type) || 'Short text';
+  modal(existing?'Edit field':'Add field to '+sectionTitle(key),
+    field('label','Field label',existing?.label,'text','required maxlength="80"')+
+    (existing?'<p>Field type: '+esc(selectedType)+'</p>':field('type','Field type',selectedType,Object.keys(fieldTypes),'required'))+
+    ((!existing||existing.type==='select')?field('options','Dropdown choices, one per line',existing?.options?.join('\n'),'long'):''),
+    async values=>{
+      const label = values.label.trim();
+      if (!label) throw Error('Enter a field label.');
+      const type = existing?.type || fieldTypes[values.type];
+      const options = type==='select'?[...new Set(values.options.split(/\r?\n/).map(x=>x.trim()).filter(Boolean))]:[];
+      if (type==='select' && !options.length) throw Error('Enter at least one choice.');
+      await changeDesign(design=>{
+        const section = design[key] ??= {fields:[],presets:[]};
+        const next = {id:id || 'field-'+crypto.randomUUID(),label,type,options};
+        section.fields = existing ? section.fields.map(f=>f.id===id?next:f) : [...section.fields,next];
+      });
+    });
+};
+window.saveRecordPreset = (section,index) => {
+  const record = current()?.sheet[section]?.[index];
+  if (!gm() || !record) return;
+  $('modal').close();
+  modal('Save record as preset',field('label','Preset name',record.name,'text','required maxlength="80"'),async values=>{
+    const label = values.label.trim();
+    if (!label) throw Error('Enter a preset name.');
+    const {id,...data} = record;
+    await changeDesign(design=>{
+      const group = design[section] ??= {fields:[],presets:[]};
+      group.presets.push({label,record:data});
+    });
+    notice('Preset saved for this campaign');
+  });
+};
+const nationWithPresets = nationView;
+nationView = function(){
+  let html = nationWithPresets();
+  const nation = current();
+  if (!nation) return html;
+  for (const [key,section] of Object.entries(sheetDesign())) {
+    if (sections.includes(key)) {
+      for (const f of section.fields || []) {
+        html = html.replaceAll(`<div class="small">${esc(f.id)}</div>`,`<div class="small">${esc(f.label)}</div>`);
+      }
+      continue;
+    }
+    const controls = gm()?`<button onclick="editSection('${key}')">Manage records</button><button class="primary" onclick="editRecord('${key}')">+ Add record</button><button onclick="pickRecordPreset('${key}')">Use preset</button>`:'';
+    const rows = (nation.sheet[key] || []).map(record=>`<div class="card"><strong>${esc(record.name)}</strong>
+      <div class="grid">${(section.fields || []).filter(f=>record[f.id]!==undefined&&record[f.id]!=='').map(f=>`<div><div class="small">${esc(f.label)}</div><div style="white-space:pre-wrap">${esc(record[f.id])}</div></div>`).join('')}</div></div>`).join('');
+    html += `<div class="card"><div class="row"><h2>${esc(section.label)}</h2><div class="spacer"></div>${controls}</div>${rows||empty('No records.')}</div>`;
+  }
+  return html;
 };
 $('logout').onclick=async()=>{await db.auth.signOut();account=null;camp=null;campaigns=[];nations=[];actions=[];drafts=[];render()};
 db.auth.onAuthStateChange((event,session)=>{account=session?.user||null;if(!account){camp=null;render()}else setTimeout(load,0)});let {data:{session}}=await db.auth.getSession();account=session?.user||null;if(account)await load();else render();setInterval(()=>{if(account&&!$('modal').open&&!document.activeElement?.closest('form'))load()},15000);
